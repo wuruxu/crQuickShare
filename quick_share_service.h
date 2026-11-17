@@ -7,8 +7,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "base/files/file_path.h"
+#include "base/time/time.h"
 #include "crQuickShare/hotspot_upgrade.h"
 #include "crQuickShare/endpoint_info_codec.h"
 #include "crQuickShare/wifi_direct_go.h"
@@ -47,7 +49,21 @@ struct Peer {
   // Local diagnostics only, never serialized or used for authentication.
   uint64_t discovery_cache_id = 0;
   unsigned discovery_interface = 0;
-  bool operator==(const Peer&) const = default;
+  // LAN: oldest reception among the primary route's live PTR/SRV/TXT/A records.
+  // BLE: reception of the selected advertisement or GATT record. Null = unknown.
+  base::TimeTicks discovery_record_received;
+  // Snapshot taken by MergeWithLan; a candidate is not a tested connection.
+  bool bluetooth_candidate_checked = false;
+  base::TimeTicks bluetooth_candidate_seen;
+  bool operator==(const Peer& other) const {
+    // Freshness diagnostics must not cause UI list changes on every refresh.
+    const auto fields = [](const Peer& peer) {
+      return std::tie(peer.id, peer.name, peer.address, peer.port, peer.alternate_addresses,
+          peer.routes, peer.endpoint_info, peer.classic_bluetooth_address, peer.public_name_info,
+          peer.bluetooth_address, peer.ble_only, peer.discovery_cache_id, peer.discovery_interface);
+    };
+    return fields(*this) == fields(other);
+  }
 };
 enum class Phase { kIdle, kConnecting, kConfirm, kWaiting, kTransferring,
                    kRestoringNetwork, kComplete, kSent, kRejected, kCancelled, kTimedOut, kError };

@@ -63,6 +63,9 @@ bool GattReadable(const device::BluetoothRemoteGattCharacteristic* characteristi
 bool SameEndpoint(const Peer& a, const Peer& b) {
   return a.id == b.id && a.endpoint_info == b.endpoint_info;
 }
+bool BluetoothSendReady(const Peer& peer) {
+  return !peer.classic_bluetooth_address.empty() && !EndpointName(peer.endpoint_info).empty();
+}
 std::string AdvertisementHash(std::string_view bytes) {
   const auto digest = crypto::hash::Sha256(bytes);
   return std::string(base::as_string_view(base::span(digest).first<4>()));
@@ -710,22 +713,22 @@ struct BleDiscovery::Impl : device::BluetoothAdapter::Observer {
     gatt_request->stage_started = now;
   }
   bool SendReady(const Record& record, base::TimeTicks now) const {
-    bool named = false, routed = false;
+    bool ready = false;
     auto include = [&](const Record& other) {
       if (now - other.seen >= kLifetime || !SameEndpoint(record.peer, other.peer)) return;
-      named |= !EndpointName(other.peer.endpoint_info).empty();
-      routed |= !other.peer.classic_bluetooth_address.empty();
+      ready |= BluetoothSendReady(other.peer);
     };
     include(record);
-    if (named && routed) return true;
+    if (ready) return true;
     // Associate only protocol discovery keys + endpoint/header, never display
-    // names, BLE addresses, or a bloom-filter/header hash alone.
+    // names, BLE addresses, or a bloom-filter/header hash alone. Require one
+    // complete route, just as MergeWithLan does when selecting a send target.
     for (const auto& [address, other] : records) include(other);
     for (const auto& [address, entry] : gatt_entries) {
       if (now - entry.seen >= kLifetime) continue;
       for (const auto& [slot, other] : entry.slots) include(other);
     }
-    return named && routed;
+    return ready;
   }
   int GattPriority(const GattEntry& entry, base::TimeTicks now) const {
     bool known = false;
@@ -1063,10 +1066,11 @@ struct BleDiscovery::Impl : device::BluetoothAdapter::Observer {
       return;
     }
     if (peer) {
+      const auto now = base::TimeTicks::Now();
       const auto hash = AdvertisementHash(base::as_string_view(base::span(value)));
-      if (auto lost = lost_hashes.find(hash); lost != lost_hashes.end() && lost->second > base::TimeTicks::Now()) {
+      if (auto lost = lost_hashes.find(hash); lost != lost_hashes.end() && lost->second > now) {
         ++lost_suppressed;
-        RememberLost(lost_headers, gatt_request->header, base::TimeTicks::Now());
+        RememberLost(lost_headers, gatt_request->header, now);
         gatt_entries.erase(gatt_request->address);
         // ReadGattSlot observes the revoked header after the native callback.
         base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
@@ -1075,11 +1079,24 @@ struct BleDiscovery::Impl : device::BluetoothAdapter::Observer {
       }
       gatt_request->advertisement_hashes.insert(hash);
       if (!peer->name.empty()) ++named_updates;
-      gatt_request->results.insert_or_assign(slot, Record{*peer, base::TimeTicks::Now(), hash});
+      const Record record{*peer, now, hash};
+      gatt_request->results.insert_or_assign(slot, record);
+      const auto entry = gatt_entries.find(gatt_request->address);
+      const bool published = entry != gatt_entries.end() &&
+          entry->second.last_token == token && entry->second.header.bytes == gatt_request->header &&
+          now - entry->second.seen < kLifetime && !lost_headers.contains(gatt_request->header);
+      if (published) {
+        // Expose this validated slot while the remaining reads continue. Keep
+        // its read timestamp when FinishGatt commits again; partial success
+        // does not mark the whole header resolved or reset failure backoff.
+        entry->second.slots.insert_or_assign(slot, record);
+        entry->second.skip_logged = false;
+      }
       LOG(INFO) << "crQuickShare: BLE GATT endpoint resolved; request=" << token
                 << "; address=" << gatt_request->address << "; endpoint_id=" << base::HexEncode(peer->id)
                 << "; name_present=" << !peer->name.empty()
                 << "; classic_address_present=" << !peer->classic_bluetooth_address.empty()
+                << "; published=" << published
                 << "; scan_elapsed_ms=" << (discovery_started.is_null() ? -1 :
                     (base::TimeTicks::Now() - discovery_started).InMilliseconds())
                 << "; observation_time_ticks_us=" << base::TimeTicks::Now().since_origin().InMicroseconds();
@@ -1268,8 +1285,7 @@ std::vector<Peer> BleDiscovery::MergeWithLan(std::vector<Peer> peers) const {
                     base::TimeTicks seen, const char* source, unsigned slot = 0) {
     if (now - seen >= kLifetime) return;
     if (!impl_->discovery_started.is_null()) {
-      const bool connectable = !EndpointName(peer.endpoint_info).empty() &&
-          !peer.classic_bluetooth_address.empty();
+      const bool connectable = BluetoothSendReady(peer);
       if (!impl_->first_candidate_logged || (connectable && !impl_->first_connectable_logged)) {
         LOG(INFO) << "crQuickShare: BLE discovery readiness; source=" << source
                   << "; endpoint_id=" << base::HexEncode(peer.id)
@@ -1289,6 +1305,7 @@ std::vector<Peer> BleDiscovery::MergeWithLan(std::vector<Peer> peers) const {
             ":" + base::HexEncode(peer.id),
         SystemName(impl_->adapter.get(), address)});
     candidates.back().peer.bluetooth_address = address;
+    candidates.back().peer.discovery_record_received = seen;
     if (impl_->bootstrap.CanProbe(peer)) {
       probe_candidate = true;
       if (impl_->gatt_request || impl_->gatt_connect_pending) {
@@ -1359,11 +1376,18 @@ std::vector<Peer> BleDiscovery::MergeWithLan(std::vector<Peer> peers) const {
   std::erase_if(peers, [&](const Peer& peer) {
     return peer.name.empty() || !emitted_ids.insert(peer.id).second;
   });
+  // Select the endpoint generation before ranking routes. Within that
+  // generation, prefer a complete Bluetooth route over a newer compact
+  // advertisement without a classic address. Preserve freshness order within
+  // each group and retain each record's own expiry; LAN routes still win.
+  std::ranges::stable_partition(candidates, [](const Candidate& item) {
+    return BluetoothSendReady(item.peer);
+  });
   for (const auto& item : candidates) {
     if (!current_info(item.peer) || !emitted_ids.insert(item.peer.id).second)
       continue;
-    // Candidates are newest first. Keep one complete route, including its
-    // protocol name and Bluetooth address, without reviving older GATT info.
+    // Keep one intact route; never combine fields from different records or
+    // revive an expired record or a previous endpoint generation.
     Peer peer = item.peer;
     if (peer.name.empty()) peer.name = item.system_name;
     peers.push_back(std::move(peer));
@@ -1371,6 +1395,17 @@ std::vector<Peer> BleDiscovery::MergeWithLan(std::vector<Peer> peers) const {
   // DCT carries no Sharing endpoint_info and uses its separate discovery path.
   for (const auto& [address, record] : impl_->dct_records) {
     if (now - record.seen < kLifetime) peers.push_back(record.peer);
+  }
+  // Diagnose compatible Bluetooth alternatives without changing route ranking,
+  // copying transport fields into LAN peers, or enabling automatic fallback.
+  for (auto& peer : peers) {
+    peer.bluetooth_candidate_checked = true;
+    peer.bluetooth_candidate_seen = {};
+    for (const auto& item : candidates) {
+      if (item.peer.id == peer.id && item.peer.endpoint_info == peer.endpoint_info &&
+          BluetoothSendReady(item.peer))
+        peer.bluetooth_candidate_seen = std::max(peer.bluetooth_candidate_seen, item.seen);
+    }
   }
   return peers;
 }

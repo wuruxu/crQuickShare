@@ -749,6 +749,8 @@ std::vector<Peer> MdnsDiscovery::Peers() const {
         if (existing == peers.end()) {
           Peer peer; peer.id = endpoint; peer.name = name; peer.endpoint_info = info; peer.address = ip; peer.port = port;
           peer.discovery_interface = index;
+          peer.discovery_record_received = std::min({ptr.life.received, srv->life.received,
+              txt->life.received, address.life.received});
           const auto resolution = resolutions_.find(Key(index, ptr.record.target, 12));
           if (resolution != resolutions_.end()) peer.discovery_cache_id = resolution->second.id;
           peers.push_back(std::move(peer));

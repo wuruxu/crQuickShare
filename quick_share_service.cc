@@ -26,6 +26,7 @@
 #include "crQuickShare/connection_listener.h"
 #include "crQuickShare/file_storage.h"
 #include "crQuickShare/transport_channel.h"
+#include "net/base/net_errors.h"
 #include "third_party/nearby/connections/implementation/proto/offline_wire_formats.pb.h"
 #include "third_party/nearby/sharing/proto/wire_format.pb.h"
 #include "securegcm/ukey2_handshake.h"
@@ -2473,10 +2474,12 @@ void QuickShareService::Impl::Start(std::unique_ptr<TransportChannel> transport,
     bool connected = session.channel != nullptr;
     if (outgoing && !session.bootstrap_sent_bytes && prepared && session.Active()) {
       session.Stage("tcp_connect");
-      LOG(INFO) << "crQuickShare: Selected discovery record; session=" << session.diagnostic_session
-                << "; cache_id=" << outgoing->peer.discovery_cache_id << "; interface=" << outgoing->peer.discovery_interface;
       connected = false;
       auto routes = outgoing->peer.routes;
+      auto record_received = outgoing->peer.discovery_record_received;
+      auto cache_id = outgoing->peer.discovery_cache_id;
+      auto discovery_interface = outgoing->peer.discovery_interface;
+      bool routes_refreshed = false;
       // Refresh paths after potentially slow source preflight. Retain the
       // selected identity; never substitute another device with the same name.
       {
@@ -2485,7 +2488,13 @@ void QuickShareService::Impl::Start(std::unique_ptr<TransportChannel> transport,
           return candidate.id == outgoing->peer.id && candidate.endpoint_info == outgoing->peer.endpoint_info &&
                  candidate.port == outgoing->peer.port;
         });
-        if (peer != state.peers.end() && !peer->routes.empty()) routes = peer->routes;
+        if (peer != state.peers.end() && !peer->routes.empty()) {
+          routes = peer->routes;
+          record_received = peer->discovery_record_received;
+          cache_id = peer->discovery_cache_id;
+          discovery_interface = peer->discovery_interface;
+          routes_refreshed = true;
+        }
       }
       // Compatibility for callers without discovery route information only.
       if (routes.empty()) {
@@ -2493,8 +2502,21 @@ void QuickShareService::Impl::Start(std::unique_ptr<TransportChannel> transport,
         for (const auto& ip : outgoing->peer.alternate_addresses)
           if (ip != outgoing->peer.address && routes.size() < 32) routes.push_back({ip, {}, 0});
       }
+      LOG(INFO) << "crQuickShare: Selected discovery record; session=" << session.diagnostic_session
+                << "; endpoint_id=" << base::HexEncode(outgoing->peer.id)
+                << "; endpoint_info_bytes=" << outgoing->peer.endpoint_info.size()
+                << "; cache_id=" << cache_id << "; interface=" << discovery_interface
+                << "; record_age_ms=" << (record_received.is_null() ? -1 :
+                    (base::TimeTicks::Now() - record_received).InMilliseconds())
+                << "; record_age_basis=oldest_ptr_srv_txt_a; routes_refreshed=" << routes_refreshed
+                << "; route_count=" << routes.size()
+                << "; bluetooth_candidate_checked=" << outgoing->peer.bluetooth_candidate_checked
+                << "; bluetooth_candidate_at_selection=" << !outgoing->peer.bluetooth_candidate_seen.is_null()
+                << "; bluetooth_candidate_age_ms=" << (outgoing->peer.bluetooth_candidate_seen.is_null() ? -1 :
+                    (base::TimeTicks::Now() - outgoing->peer.bluetooth_candidate_seen).InMilliseconds());
       auto until = base::TimeTicks::Now() + base::Seconds(10);
       size_t attempt = 0;
+      size_t timed_out_attempts = 0;
       for (const auto& route : routes) {
         if (!session.Active() || base::TimeTicks::Now() >= until) break;
         ++attempt;
@@ -2516,12 +2538,32 @@ void QuickShareService::Impl::Start(std::unique_ptr<TransportChannel> transport,
         const auto attempt_until = std::min(until, base::TimeTicks::Now() + budget);
         auto result = ConnectTcpChannel(route.address, outgoing->peer.port, attempt_until,
             [&session] { return session.Active(); }, route.local_address, route.interface_index);
-        report_attempt(result.outcome, result.system_error);
+        const bool attempt_timed_out = !result.channel &&
+            (std::string_view(result.outcome) == "timed_out" ||
+             (result.system_error && net::MapSystemError(result.system_error) == net::ERR_TIMED_OUT));
+        if (attempt_timed_out) ++timed_out_attempts;
+        report_attempt(attempt_timed_out ? "timed_out" : result.outcome, result.system_error);
         session.channel = std::move(result.channel);
         connected = session.channel != nullptr;
         if (connected) break;
       }
-      if (!connected && session.Active()) session.Fail("Unable to connect to any advertised address", Failure::kConnection);
+      const bool budget_expired = !connected && base::TimeTicks::Now() >= until;
+      LOG(INFO) << "crQuickShare: TCP connection summary; session=" << session.diagnostic_session
+                << "; endpoint_id=" << base::HexEncode(outgoing->peer.id)
+                << "; connected=" << connected << "; attempts=" << attempt
+                << "; timed_out_attempts=" << timed_out_attempts << "; budget_expired=" << budget_expired;
+      if (!connected && session.Active()) {
+        LOG(INFO) << "crQuickShare: Transport fallback skipped; session=" << session.diagnostic_session
+                  << "; endpoint_id=" << base::HexEncode(outgoing->peer.id)
+                  << "; from=WIFI_LAN; to=BLUETOOTH; reason=automatic_fallback_not_implemented"
+                  << "; bluetooth_candidate_checked=" << outgoing->peer.bluetooth_candidate_checked
+                  << "; bluetooth_candidate_at_selection=" << !outgoing->peer.bluetooth_candidate_seen.is_null();
+        // A failed address must not stop later attempts. Classify timeout only
+        // after all usable routes failed, and never override cancellation.
+        session.timed_out = timed_out_attempts > 0 || budget_expired;
+        session.Fail(session.timed_out ? "Unable to connect to any advertised address; TCP connection timed out" :
+            "Unable to connect to any advertised address", Failure::kConnection);
+      }
     }
     bool success = prepared && connected && session.Active() && (outgoing ? session.SendFiles(prepared_files, prepared_intro, prepared_total) : session.ReceiveFiles());
     session.LogUpgradeTraffic(success);
@@ -2620,7 +2662,16 @@ void QuickShareService::Impl::Discover() {
       }
     }
     auto peers = discovery->Peers();
-    { std::lock_guard guard(mutex); if (state.peers != peers) { LOG(INFO) << "crQuickShare: Discovery list updated; previous_count=" << state.peers.size() << "; current_count=" << peers.size(); state.peers = std::move(peers); ++state.revision; } }
+    {
+      std::lock_guard guard(mutex);
+      if (state.peers != peers) {
+        LOG(INFO) << "crQuickShare: Discovery list updated; previous_count=" << state.peers.size() << "; current_count=" << peers.size();
+        ++state.revision;
+      }
+      // Keep diagnostic reception timestamps fresh without notifying the UI
+      // when only DNS record lifetimes changed.
+      state.peers = std::move(peers);
+    }
     if (busy || !receiving || stop) pending.clear();
     auto incoming = listener->Accept(100);
     if (!incoming.channel) {
@@ -2762,6 +2813,8 @@ bool QuickShareService::Send(const Peer& peer, std::vector<base::FilePath> paths
   });
   if (it == impl_->state.peers.end()) return false;
   Peer selected = *it;
+  selected.bluetooth_candidate_checked = peer.bluetooth_candidate_checked;
+  selected.bluetooth_candidate_seen = peer.bluetooth_candidate_seen;
   if (selected.name.empty()) {
     const auto& info = selected.endpoint_info;
     const auto& public_info = peer.public_name_info;
